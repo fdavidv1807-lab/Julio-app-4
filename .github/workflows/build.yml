@@ -1,3 +1,4 @@
+
 name: Compilar APK
 
 on:
@@ -19,6 +20,89 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
+      # BLOQUE 1 — ejecutar pruebas (diagnóstico; temporal, D-6)
+      - name: Pruebas unitarias (diagnóstico, no bloquea)
+        id: pruebas
+        continue-on-error: true
+        working-directory: julio
+        run: |
+          set -o pipefail
+          mkdir -p "$GITHUB_WORKSPACE/test-logs"
+          gradle testDebugUnitTest --console=plain --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/test-logs/gradle-testDebugUnitTest.log"
+
+      # BLOQUE 2 — resumen en la página de la ejecución (siempre)
+      - name: Resumen de pruebas
+        if: always()
+        continue-on-error: true   # el resumen jamás debe impedir compilar el APK
+        working-directory: julio
+        run: |
+          python3 - app/build/test-results/testDebugUnitTest "${{ steps.pruebas.outcome }}" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          """Resume los XML de JUnit. No oculta nada: reporta XML ilegibles y contradicciones con el resultado del paso."""
+          import glob, sys, xml.etree.ElementTree as ET
+          carpeta, resultado = sys.argv[1], sys.argv[2]
+          archivos = sorted(glob.glob(carpeta + "/*.xml"))
+          print("## Pruebas unitarias")
+          print(f"Resultado del paso de pruebas (Gradle): **{resultado}**")
+          if not archivos:
+              print("\n**No se generaron archivos de resultados.** La tarea no llegó a ejecutar pruebas (error al compilar las pruebas, de dependencias o del entorno). Revisar el registro del paso.")
+              sys.exit(0)
+          t = f = e = s = 0
+          clases = set()
+          detalle = []
+          ilegibles = []
+          for a in archivos:
+              try:
+                  raiz = ET.parse(a).getroot()
+              except Exception as ex:
+                  ilegibles.append((a.split("/")[-1], f"{type(ex).__name__}: {ex}"))
+                  continue
+              for c in raiz.iter("testcase"):
+                  t += 1
+                  clases.add(c.get("classname", ""))
+                  nombre = c.get("classname", "") + "." + c.get("name", "")
+                  hijo = {x.tag: x for x in c if x.tag in ("failure", "error", "skipped")}
+                  if "failure" in hijo:
+                      f += 1; detalle.append(("FALLO", nombre, (hijo["failure"].get("message") or "")[:300]))
+                  elif "error" in hijo:
+                      e += 1; detalle.append(("ERROR", nombre, (hijo["error"].get("message") or "")[:300]))
+                  elif "skipped" in hijo:
+                      s += 1; detalle.append(("OMITIDA", nombre, ""))
+          ok = t - f - e - s
+          print(f"Total leído: **{t}** · Aprobadas: **{ok}** · Fallidas: **{f}** · Errores: **{e}** · Omitidas: **{s}**")
+          print(f"Clases de prueba distintas: {len(clases)} · Archivos XML encontrados: {len(archivos)} · Ilegibles: {len(ilegibles)}")
+          if ilegibles:
+              print("\n**ADVERTENCIA: hay archivos de resultados que no se pudieron leer; los totales son PARCIALES y no deben tomarse como aprobación.**")
+              print("\n| Archivo ilegible | Error |\n|---|---|")
+              for n, m in ilegibles:
+                  print(f"| `{n}` | {m.replace('|','/').replace(chr(10),' ')[:300]} |")
+          if t == 0:
+              print("\n**ADVERTENCIA: los XML no contienen ninguna prueba (0 casos leídos).**")
+          if resultado != "success" and (f + e) == 0:
+              print("\n**ADVERTENCIA: Gradle terminó con resultado distinto de success, pero los XML legibles no muestran fallos. Posible error de ejecución o de entorno; revisar el registro.**")
+          if resultado == "success" and (f + e) > 0:
+              print("\n**ADVERTENCIA: Gradle informa success pero los XML muestran fallos o errores. Revisar el registro.**")
+          if detalle:
+              print("\n| Tipo | Prueba | Mensaje |")
+              print("|---|---|---|")
+              for k, n, m in detalle:
+                  print(f"| {k} | `{n}` | {m.replace('|','/').replace(chr(10),' ')} |")
+          if f or e or s:
+              print("\n**Hay pruebas sin aprobar. Las omitidas NO cuentan como aprobadas.**")
+          PY
+
+      # BLOQUE 3 — informes descargables (siempre, también con fallos)
+      - name: Subir informes de pruebas
+        if: always()
+        continue-on-error: true   # subir informes jamás debe impedir compilar el APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: julio-test-reports
+          path: |
+            julio/app/build/reports/tests/testDebugUnitTest/
+            julio/app/build/test-results/testDebugUnitTest/
+            test-logs/
+          if-no-files-found: warn
+
       - name: Compilar APK debug
         working-directory: julio
         run: gradle assembleDebug
